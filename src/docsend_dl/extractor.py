@@ -30,6 +30,10 @@ DOCSEND_URL_PATTERN = re.compile(
 
 _VIEW_SLUG_PATTERN = re.compile(r"/view/([a-zA-Z0-9]+)")
 
+# URL patterns for classifying space navigation targets.
+_SPACE_FOLDER_URL_RE = re.compile(r"/view/s/[a-zA-Z0-9]+/f/[a-zA-Z0-9]+")
+_SPACE_DOC_URL_RE = re.compile(r"/view/[a-zA-Z0-9]+/d/[a-zA-Z0-9]+")
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -569,10 +573,6 @@ async def extract_space(
             f"Expected a space URL (/view/s/...) but got: {url}"
         )
 
-    # Regex patterns for URL classification after clicking items.
-    _folder_url_re = re.compile(r"/view/s/[a-zA-Z0-9]+/f/[a-zA-Z0-9]+")
-    _doc_url_re = re.compile(r"/view/[a-zA-Z0-9]+/d/[a-zA-Z0-9]+")
-
     async with async_playwright() as p:
         _report("Launching browser...")
         browser, context, page = await _setup_browser(p, headless=headless)
@@ -630,7 +630,7 @@ async def extract_space(
                             continue
                         new_url = page.url
                         if (
-                            _folder_url_re.search(new_url)
+                            _SPACE_FOLDER_URL_RE.search(new_url)
                             and new_url not in visited_folder_urls
                         ):
                             folder_urls_to_visit.append(new_url)
@@ -651,7 +651,7 @@ async def extract_space(
                         doc_url = new_page.url
                         await new_page.close()
 
-                        if _doc_url_re.search(doc_url):
+                        if _SPACE_DOC_URL_RE.search(doc_url):
                             if not any(
                                 d.url == doc_url for d in all_documents
                             ):

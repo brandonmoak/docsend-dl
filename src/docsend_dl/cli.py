@@ -19,12 +19,11 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
-from . import DeckDownloadResult, SpaceDownloadResult, _resolve_pdf_path
+from . import _resolve_pdf_path
 from .assembler import assemble_pdf
 from .downloader import DownloadResult, download_slides
 from .extractor import (
     DocSendError,
-    SpaceDocument,
     classify_docsend_url,
     extract_slide_urls,
     extract_space,
