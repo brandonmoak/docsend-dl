@@ -19,12 +19,15 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
-from . import _resolve_pdf_path
+from . import DeckDownloadResult, SpaceDownloadResult, _resolve_pdf_path
 from .assembler import assemble_pdf
 from .downloader import DownloadResult, download_slides
 from .extractor import (
     DocSendError,
+    SpaceDocument,
+    classify_docsend_url,
     extract_slide_urls,
+    extract_space,
 )
 
 
@@ -43,14 +46,16 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="docsend-dl",
         description=(
             "Download all slides from a public DocSend deck as a PDF (default)"
-            " or individual PNG images."
+            " or individual PNG images.  Supports single documents and"
+            " spaces (folders with multiple documents)."
         ),
     )
     parser.add_argument(
         "url",
         help=(
-            "DocSend deck URL (e.g. https://docsend.com/view/XXXXXX"
-            " or https://docsend.com/v/SPACE/NAME)"
+            "DocSend URL — a single deck (e.g. https://docsend.com/view/XXXXXX)"
+            ", a space (https://docsend.com/view/s/XXXXXX),"
+            " or a short link (https://docsend.com/v/SPACE/NAME)"
         ),
     )
     parser.add_argument(
@@ -58,9 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Output path. In PDF mode (default): a .pdf file path, a"
-            " directory, or omit for {title}.pdf in CWD. In --images mode:"
-            " output directory (default: deck title in CWD)."
+            "Output path. For single decks in PDF mode: a .pdf file path, a"
+            " directory, or omit for {title}.pdf in CWD. For spaces: output"
+            " directory (default: space title in CWD). In --images mode:"
+            " output directory."
         ),
     )
     parser.add_argument(
@@ -85,7 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--email",
         type=str,
         default=None,
-        help="Email address for email-gated decks",
+        help="Email address for email-gated decks or spaces",
     )
     return parser
 
@@ -96,6 +102,7 @@ async def _download_with_progress(
     urls: list[str | None],
     output_dir: Path,
     slide_count: int,
+    description: str = "Downloading slides",
 ) -> DownloadResult:
     """Download slides with a rich progress bar."""
     progress = Progress(
@@ -108,7 +115,7 @@ async def _download_with_progress(
     )
     with progress:
         task_id = progress.add_task(
-            description="Downloading slides",
+            description=description,
             total=slide_count,
         )
         return await download_slides(
@@ -118,8 +125,13 @@ async def _download_with_progress(
         )
 
 
-async def _async_main(args: argparse.Namespace) -> None:
-    console = Console()
+# -----------------------------------------------------------------------
+# Single-document download
+# -----------------------------------------------------------------------
+
+
+async def _download_single(args: argparse.Namespace, console: Console) -> bool:
+    """Download a single document.  Returns True if there were failures."""
     start_time = time.monotonic()
 
     with console.status("[bold blue]Launching browser...") as status:
@@ -173,55 +185,189 @@ async def _async_main(args: argparse.Namespace) -> None:
             title=f"[bold green]Done in {elapsed:.1f}s[/bold green]",
             border_style="green" if not result.failures else "yellow",
         ))
-    else:
-        pdf_path = _resolve_pdf_path(
-            output=args.output,
-            deck_title=deck_info.title,
+        return bool(result.failures)
+
+    pdf_path = _resolve_pdf_path(
+        output=args.output,
+        deck_title=deck_info.title,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="docsend_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+
+        result = await _download_with_progress(
+            console=console,
+            urls=deck_info.image_urls,
+            output_dir=tmp_path,
+            slide_count=deck_info.slide_count,
         )
 
-        with tempfile.TemporaryDirectory(prefix="docsend_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
+        image_paths = sorted(tmp_path.glob("slide_*.png"))
 
-            result = await _download_with_progress(
+        pdf_size = 0
+        if image_paths:
+            with console.status("[bold blue]Assembling PDF..."):
+                pdf_size = assemble_pdf(
+                    image_paths=image_paths,
+                    output_path=pdf_path,
+                )
+
+    elapsed = time.monotonic() - start_time
+
+    summary_lines = [
+        f"[bold]Slides saved:[/bold] {result.successes}/{deck_info.slide_count}",
+    ]
+    if result.failures:
+        summary_lines.append(
+            f"[bold red]Failed:[/bold red] {result.failures}"
+        )
+        for name in result.failed_slides:
+            summary_lines.append(f"  [red]- {name}[/red]")
+    summary_lines.append(
+        f"[bold]PDF size:[/bold] {_format_size(pdf_size)}"
+    )
+    summary_lines.append(f"[bold]Output:[/bold] {pdf_path}")
+
+    console.print(Panel(
+        "\n".join(summary_lines),
+        title=f"[bold green]Done in {elapsed:.1f}s[/bold green]",
+        border_style="green" if not result.failures else "yellow",
+    ))
+    return bool(result.failures)
+
+
+# -----------------------------------------------------------------------
+# Space (folder) download
+# -----------------------------------------------------------------------
+
+
+async def _download_space(args: argparse.Namespace, console: Console) -> bool:
+    """Download all documents in a space.  Returns True if there were failures."""
+    start_time = time.monotonic()
+
+    # Phase 1 — crawl the space and extract slide URLs for every document.
+    with console.status("[bold blue]Launching browser...") as status:
+        space_info, deck_infos = await extract_space(
+            url=args.url,
+            headless=args.headless,
+            on_status=lambda msg: status.update(f"[bold blue]{msg}"),
+            email=args.email,
+        )
+
+    console.print(
+        f'Found space: [bold]"{space_info.title}"[/bold]'
+        f" ({len(space_info.documents)} document(s))"
+    )
+
+    for i, (doc, deck_info) in enumerate(
+        zip(space_info.documents, deck_infos), 1,
+    ):
+        console.print(
+            f"  {i}. [bold]{deck_info.title}[/bold]"
+            f" ({deck_info.slide_count} slides)"
+        )
+
+    output_dir = Path(args.output) if args.output else Path(space_info.title)
+    output_dir = output_dir.resolve()
+
+    # Phase 2 — download images and assemble PDFs for each document.
+    has_failures = False
+
+    for i, (doc, deck_info) in enumerate(
+        zip(space_info.documents, deck_infos), 1,
+    ):
+        console.rule(
+            f"[bold]Document {i}/{len(deck_infos)}: {deck_info.title}[/bold]"
+        )
+
+        valid_count = sum(1 for u in deck_info.image_urls if u)
+        console.print(
+            f"Got {valid_count}/{deck_info.slide_count} image URLs"
+        )
+
+        if args.images:
+            doc_output = (output_dir / deck_info.title).resolve()
+
+            dl_result = await _download_with_progress(
                 console=console,
                 urls=deck_info.image_urls,
-                output_dir=tmp_path,
+                output_dir=doc_output,
                 slide_count=deck_info.slide_count,
+                description=f"Downloading [{i}/{len(deck_infos)}]",
             )
 
-            image_paths = sorted(tmp_path.glob("slide_*.png"))
+            if dl_result.failures:
+                has_failures = True
+                console.print(
+                    f"  [yellow]Warning:[/yellow] {dl_result.failures} "
+                    f"slide(s) failed for {deck_info.title}"
+                )
+            console.print(f"  Saved to {doc_output}")
 
-            pdf_size = 0
-            if image_paths:
-                with console.status("[bold blue]Assembling PDF..."):
-                    pdf_size = assemble_pdf(
-                        image_paths=image_paths,
-                        output_path=pdf_path,
-                    )
+        else:
+            pdf_path = (output_dir / f"{deck_info.title}.pdf").resolve()
 
-        elapsed = time.monotonic() - start_time
+            with tempfile.TemporaryDirectory(prefix="docsend_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
 
-        summary_lines = [
-            f"[bold]Slides saved:[/bold] {result.successes}/{deck_info.slide_count}",
-        ]
-        if result.failures:
-            summary_lines.append(
-                f"[bold red]Failed:[/bold red] {result.failures}"
-            )
-            for name in result.failed_slides:
-                summary_lines.append(f"  [red]- {name}[/red]")
-        summary_lines.append(
-            f"[bold]PDF size:[/bold] {_format_size(pdf_size)}"
-        )
-        summary_lines.append(f"[bold]Output:[/bold] {pdf_path}")
+                dl_result = await _download_with_progress(
+                    console=console,
+                    urls=deck_info.image_urls,
+                    output_dir=tmp_path,
+                    slide_count=deck_info.slide_count,
+                    description=f"Downloading [{i}/{len(deck_infos)}]",
+                )
 
-        console.print(Panel(
-            "\n".join(summary_lines),
-            title=f"[bold green]Done in {elapsed:.1f}s[/bold green]",
-            border_style="green" if not result.failures else "yellow",
-        ))
+                image_paths = sorted(tmp_path.glob("slide_*.png"))
 
-    if result.failures:
+                if image_paths:
+                    with console.status("[bold blue]Assembling PDF..."):
+                        assemble_pdf(
+                            image_paths=image_paths,
+                            output_path=pdf_path,
+                        )
+
+            if dl_result.failures:
+                has_failures = True
+                console.print(
+                    f"  [yellow]Warning:[/yellow] {dl_result.failures} "
+                    f"slide(s) failed for {deck_info.title}"
+                )
+            console.print(f"  Saved to {pdf_path}")
+
+    elapsed = time.monotonic() - start_time
+
+    summary_lines = [
+        f"[bold]Space:[/bold] {space_info.title}",
+        f"[bold]Documents:[/bold] {len(deck_infos)}",
+        f"[bold]Output:[/bold] {output_dir}",
+    ]
+
+    console.print(Panel(
+        "\n".join(summary_lines),
+        title=f"[bold green]Done in {elapsed:.1f}s[/bold green]",
+        border_style="green" if not has_failures else "yellow",
+    ))
+
+    return has_failures
+
+
+# -----------------------------------------------------------------------
+# Entry points
+# -----------------------------------------------------------------------
+
+
+async def _async_main(args: argparse.Namespace) -> None:
+    console = Console()
+
+    url_type, _slug = classify_docsend_url(args.url)
+
+    if url_type == "space":
+        has_failures = await _download_space(args, console)
+    else:
+        has_failures = await _download_single(args, console)
+
+    if has_failures:
         sys.exit(1)
 
 

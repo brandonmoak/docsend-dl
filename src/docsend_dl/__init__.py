@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 
@@ -16,7 +16,11 @@ from .extractor import (
     EmailGateError,
     ExtractionError,
     InvalidURLError,
+    SpaceDocument,
+    SpaceInfo,
+    classify_docsend_url,
     extract_slide_urls,
+    extract_space,
     parse_docsend_url,
 )
 
@@ -31,10 +35,16 @@ __all__ = [
     "EmailGateError",
     "ExtractionError",
     "InvalidURLError",
+    "SpaceDocument",
+    "SpaceDownloadResult",
+    "SpaceInfo",
     "assemble_pdf",
+    "classify_docsend_url",
     "download_deck",
     "download_slides",
+    "download_space",
     "extract_slide_urls",
+    "extract_space",
     "parse_docsend_url",
 ]
 
@@ -50,6 +60,28 @@ class DeckDownloadResult:
     total_bytes: int
     failed_slides: list[str]
     output_path: Path
+
+
+@dataclass
+class SpaceDownloadResult:
+    """Combined result of downloading all documents in a space."""
+
+    space_title: str
+    document_count: int
+    document_results: list[DeckDownloadResult] = field(default_factory=list)
+    output_dir: Path = field(default_factory=lambda: Path.cwd())
+
+    @property
+    def total_successes(self) -> int:
+        return sum(r.successes for r in self.document_results)
+
+    @property
+    def total_failures(self) -> int:
+        return sum(r.failures for r in self.document_results)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(r.total_bytes for r in self.document_results)
 
 
 def _resolve_pdf_path(
@@ -194,3 +226,126 @@ async def download_deck(
         failed_slides=dl_result.failed_slides,
         output_path=pdf_path,
     )
+
+
+async def download_space(
+    url: str,
+    output: Path | str | None = None,
+    *,
+    headless: bool = True,
+    concurrency: int = 10,
+    max_retries: int = 3,
+    images_only: bool = False,
+    on_status: Callable[[str], None] | None = None,
+    on_slide_done: Callable[[], None] | None = None,
+    on_document_start: Callable[[SpaceDocument, int, int], None] | None = None,
+    on_document_done: Callable[[DeckDownloadResult], None] | None = None,
+    email: str | None = None,
+) -> SpaceDownloadResult:
+    """Download all documents from a DocSend space (folder).
+
+    Crawls the space to discover every document, then downloads each one
+    as a separate PDF (or set of PNGs when *images_only* is ``True``).
+
+    Args:
+        url: Space URL (``https://docsend.com/view/s/XXXXXX``).
+        output: Output directory.  Defaults to a directory named after
+            the space title in the current working directory.  Each
+            document becomes ``{output}/{doc_title}.pdf``.
+        headless: Run the browser in headless mode.
+        concurrency: Max concurrent image downloads per document.
+        max_retries: Retry attempts per image download.
+        images_only: Save PNGs instead of PDFs.
+        on_status: Status-message callback.
+        on_slide_done: Called after each slide image is downloaded.
+        on_document_start: Called before each document is downloaded,
+            with ``(SpaceDocument, index_1based, total)``.
+        on_document_done: Called after each document finishes with its
+            :class:`DeckDownloadResult`.
+        email: Email address for email-gated spaces.
+
+    Returns:
+        A :class:`SpaceDownloadResult` summarising the outcome.
+    """
+    space_info, deck_infos = await extract_space(
+        url=url,
+        headless=headless,
+        on_status=on_status,
+        email=email,
+    )
+
+    output_dir = Path(output) if output else Path(space_info.title)
+    output_dir = output_dir.resolve()
+
+    result = SpaceDownloadResult(
+        space_title=space_info.title,
+        document_count=len(deck_infos),
+        output_dir=output_dir,
+    )
+
+    for i, (doc, deck_info) in enumerate(
+        zip(space_info.documents, deck_infos), 1,
+    ):
+        if on_document_start:
+            on_document_start(doc, i, len(deck_infos))
+
+        if images_only:
+            doc_output = output_dir / deck_info.title
+            doc_output = doc_output.resolve()
+
+            dl_result = await download_slides(
+                urls=deck_info.image_urls,
+                output_dir=doc_output,
+                concurrency=concurrency,
+                max_retries=max_retries,
+                on_slide_done=on_slide_done,
+            )
+
+            doc_result = DeckDownloadResult(
+                deck_title=deck_info.title,
+                slide_count=deck_info.slide_count,
+                successes=dl_result.successes,
+                failures=dl_result.failures,
+                total_bytes=dl_result.total_bytes,
+                failed_slides=dl_result.failed_slides,
+                output_path=doc_output,
+            )
+        else:
+            pdf_path = (output_dir / f"{deck_info.title}.pdf").resolve()
+
+            with tempfile.TemporaryDirectory(prefix="docsend_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+
+                dl_result = await download_slides(
+                    urls=deck_info.image_urls,
+                    output_dir=tmp_path,
+                    concurrency=concurrency,
+                    max_retries=max_retries,
+                    on_slide_done=on_slide_done,
+                )
+
+                image_paths = sorted(tmp_path.glob("slide_*.png"))
+
+                pdf_size = 0
+                if image_paths:
+                    pdf_size = assemble_pdf(
+                        image_paths=image_paths,
+                        output_path=pdf_path,
+                    )
+
+            doc_result = DeckDownloadResult(
+                deck_title=deck_info.title,
+                slide_count=deck_info.slide_count,
+                successes=dl_result.successes,
+                failures=dl_result.failures,
+                total_bytes=pdf_size,
+                failed_slides=dl_result.failed_slides,
+                output_path=pdf_path,
+            )
+
+        result.document_results.append(doc_result)
+
+        if on_document_done:
+            on_document_done(doc_result)
+
+    return result
