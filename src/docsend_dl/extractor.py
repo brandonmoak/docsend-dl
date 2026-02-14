@@ -355,19 +355,25 @@ async def _handle_email_gate(
         # Space pages: give the page a moment to render.
         await page.wait_for_timeout(2_000)
 
-    # Look for the email gate.
+    # Look for the email gate.  Single-document pages use one set of
+    # selectors; space pages (React/DIG components) use another.
     email_input = await page.query_selector("#link_auth_form_email")
     if not email_input:
         email_input = await page.query_selector("input.js-auth-form_email-field")
+    if not email_input:
+        email_input = await page.query_selector('input#email[type="email"]')
 
     if email_input and email:
         if on_status:
             on_status("Email gate detected \u2014 submitting email...")
         await email_input.click()
         await email_input.fill(email)
-        continue_btn = await page.query_selector('button:has-text("Continue")')
-        if continue_btn:
-            await continue_btn.click()
+        # Try the various submit button labels used across page types.
+        submit_btn = await page.query_selector('button:has-text("Continue")')
+        if not submit_btn:
+            submit_btn = await page.query_selector('button:has-text("Confirm")')
+        if submit_btn:
+            await submit_btn.click()
         else:
             await email_input.press("Enter")
 
